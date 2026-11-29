@@ -140,6 +140,16 @@ public class NetworkManager : MonoBehaviour
             LastLoginResult = result;
             Globaldata.LoggedIn = result.IsSuccess;
 
+            // 服务端在登录成功时会带一个 token，存下来给备份接口用
+            if (result.IsSuccess)
+            {
+                AuthResponse parsed = TryParse(req.downloadHandler != null ? req.downloadHandler.text : null);
+                if (parsed != null && !string.IsNullOrEmpty(parsed.token))
+                {
+                    CloudApi.SetToken(parsed.token);
+                }
+            }
+
             if (result.IsSuccess)
                 Debug.Log($"<color=green>[Network] 登录验证成功: {result}</color>");
             else
@@ -366,6 +376,7 @@ public class NetworkManager : MonoBehaviour
         public string code;
         public string message;
         public string username;
+        public string token;
         public long timestamp;
     }
 }

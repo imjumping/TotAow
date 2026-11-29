@@ -50,6 +50,17 @@ public class Transforming : MonoBehaviour
     public Transform viewYawBase;
     public Vector3 followLocalOffset = new Vector3(0f, 0f, 0.1f);
 
+    [Header("第三人称（附身时视角缩放）")]
+    [Tooltip("附身时的相机偏移：Y 抬高、Z 向后拉远，形成第三人称。第一人称时该偏移为 0")]
+    public Vector3 thirdPersonOffset = new Vector3(0f, 0.6f, -1.8f);
+    [Tooltip("第三人称缩放（双指捏合 / 鼠标滚轮）。1 = 最大距离，0 = 完全第一人称")]
+    public float zoomSensitivity = 0.15f;
+    public float minZoomDistance = 0.5f;  // 最小距离限制，防止缩出地图
+    public float maxZoomDistance = 8f;    // 最大缩放距离
+    [Tooltip("缩放平滑速度，越大越跟手")]
+    public float zoomSmoothSpeed = 10f;
+    public bool allowThirdPerson = true;  // 是否启用第三人称缩放
+
     [Header("绑定行为")]
     [Tooltip("绑定成功后自动进入第一人称操控模式。手机上没有 M 键，开启后点“Be JumpMeow”就能直接走。")]
     public bool enterManualModeOnBind = true;
@@ -65,6 +76,15 @@ public class Transforming : MonoBehaviour
     public bool useRigidbodyWhenAvailable = true;
     public Key bindHotkey = Key.J;
     public bool disableNavObstacleWhenBound = true;
+
+    [Header("相机碰撞（自由相机不穿墙）")]
+    [Tooltip("自由相机移动时用 CharacterController 挡墙。关闭则直接穿墙（旧行为）")]
+    public bool useCameraCollision = true;
+    [Tooltip("相机对象上没有 CharacterController 时自动添加一个（场景里已有的会直接复用）")]
+    public bool autoAddCameraCollider = true;
+    [Tooltip("自动添加时的碰撞体半径/高度（复用已有 CharacterController 时不动它的参数）")]
+    public float cameraColliderRadius = 0.35f;
+    public float cameraColliderHeight = 1.2f;
 
     // ---- 运行时变量 ----
     private Vector3 targetMovePoint = Vector3.zero;
@@ -85,6 +105,16 @@ public class Transforming : MonoBehaviour
     // 状态
     private bool isRunning = false;
     private bool isCrouching = false;
+
+    // 相机碰撞 / 穿墙模式
+    private CharacterController _cameraCc;
+    private bool _noClip;
+    private float _ccVerticalVelocity;
+    private Vector3 _ccBaseCenter;
+
+    // 第三人称缩放
+    private float _zoom = 1f;              // 0=第一人称，1=最远第三人称
+    private float _zoomSmoothed = 1f;      // 平滑后的缩放值
 
     // 视觉偏移（仅自由相机）
     private float bobOffsetY = 0f;
@@ -113,6 +143,7 @@ public class Transforming : MonoBehaviour
     private void Awake()
     {
         Instance = this;
+        EnsureCameraCollider();
     }
 
     private void OnDestroy()
@@ -169,8 +200,32 @@ public class Transforming : MonoBehaviour
     private void ToggleCrouch()
     {
         if (IsSettingsOpen()) return;
+
+        // 附身时没有蹲下功能：强制站立
+        if (_isBound)
+        {
+            isCrouching = false;
+            return;
+        }
+
         isCrouching = !isCrouching;
     }
+
+    // ---- 穿墙模式（给 UGUI 按钮绑定用） ----
+
+    /// <summary>穿墙模式开关。绑到 UGUI Button 的 OnClick 即可：开着=相机无视碰撞体直接穿墙。</summary>
+    public void ToggleNoClip() => SetNoClip(!_noClip);
+
+    /// <summary>设置穿墙模式。true=穿墙（碰撞失效），false=正常挡墙。</summary>
+    public void SetNoClip(bool on)
+    {
+        _noClip = on;
+        RefreshCameraCollider();
+        Debug.Log($"[相机] 穿墙模式：{(_noClip ? "开（直接穿过墙壁）" : "关（碰撞挡墙）")}");
+    }
+
+    /// <summary>当前是否处于穿墙模式。</summary>
+    public bool IsNoClip => _noClip;
 
     public void SetInputEnabled(bool on)
     {
@@ -223,9 +278,14 @@ public class Transforming : MonoBehaviour
         moveTouchId = -1;
         lookTouchId = -1;
         joystickInput = Vector2.zero;
+
+        RefreshCameraCollider();
     }
 
-    /// <summary>取消绑定时回到初始 UI 相机位，避免相机停在角色头骨内部。</summary>
+    /// <summary>
+    /// 取消绑定、回到自由相机时，把 MainUIPos 放到“当前相机的位置”，
+    /// 这样退附身时镜头停在猫猫当前位置，不会跳回初始 UI 相机位。
+    /// </summary>
     private void ExitManualToDefaultCamera()
     {
         IsCamCanMove = false;
@@ -236,12 +296,13 @@ public class Transforming : MonoBehaviour
         appliedVisualOffsetY = 0f;
         Velocity = Vector3.zero;
 
-        if (MainUIPos != null && _hasDefaultMainUI)
+        if (MainUIPos != null)
         {
-            MainUIPos.position = _defaultMainUIPos;
-            MainUIPos.rotation = _defaultMainUIRotation;
-            targetMovePoint = _defaultMainUIPos;
-            targetRotation = _defaultMainUIRotation;
+            // MainUIPos 先到当前相机位，再让相机平滑回去
+            MainUIPos.position = transform.position;
+            MainUIPos.rotation = transform.rotation;
+            targetMovePoint = transform.position;
+            targetRotation = transform.rotation;
         }
         else
         {
@@ -254,6 +315,8 @@ public class Transforming : MonoBehaviour
             Cursor.visible = true;
             Cursor.lockState = CursorLockMode.None;
         }
+
+        RefreshCameraCollider();
     }
     #endregion
 
@@ -281,6 +344,9 @@ public class Transforming : MonoBehaviour
             }
 
             _isBound = true;
+
+            // 附身强制起身：附身时没有蹲下功能
+            isCrouching = false;
 
             // 关键修复：followTarget 在场景里被设成了头部骨骼，
             // movemeow 实际挂在它的父级/根节点上，所以必须向上找，不能只 GetComponent。
@@ -330,6 +396,7 @@ public class Transforming : MonoBehaviour
                 _targetMoveMeow.EnterDirectControl();
             }
 
+            RefreshCameraCollider();
             Debug.Log($"[相机] 已绑定到 {followTarget.name}，移动组件: {(_targetMoveMeow != null ? _targetMoveMeow.name : "无")}");
         }
         else
@@ -352,12 +419,15 @@ public class Transforming : MonoBehaviour
             targetRotation = transform.rotation;
             Velocity = Vector3.zero;
 
-            bool shouldExitManual = _manualModeEnteredByBinding;
+            // 只要还处在操控模式，解绑时一律回默认 UI 相机位。
+            // 否则相机留在角色头顶（"飞到空中"），之后退出操控时还会把 MainUIPos 钉在头上。
+            bool shouldExitManual = IsCamCanMove;
             _manualModeEnteredByBinding = false;
 
             if (shouldExitManual && exitManualModeWhenAutoBoundReleased)
                 ExitManualToDefaultCamera();
 
+            RefreshCameraCollider();
             Debug.Log("[相机] 已取消绑定。");
         }
     }
@@ -498,7 +568,9 @@ public class Transforming : MonoBehaviour
     {
         if (MainUIPos != null && !_isBound)
         {
-            Vector3 logicalPos = transform.position - new Vector3(0f, bobOffsetY + currentCrouchY, 0f);
+            // appliedVisualOffsetY 是当前真正叠加在相机上的视觉偏移（蹲下/起伏），
+            // 用它反推逻辑位置；用 bob+crouch 会在两者不同步时把相机/主锚点带飞。
+            Vector3 logicalPos = transform.position - new Vector3(0f, appliedVisualOffsetY, 0f);
             MainUIPos.position = logicalPos;
             MainUIPos.rotation = transform.rotation;
             targetMovePoint = logicalPos;
@@ -518,12 +590,16 @@ public class Transforming : MonoBehaviour
         isCrouching = false;
         bobOffsetY = 0f;
         currentCrouchY = 0f;
+        // 必须清零：不清的话下次进入操控时 ApplyVisualOffset 会按旧偏移把相机顶高一截（"飞到空中"）
+        appliedVisualOffsetY = 0f;
 
         if (Mouse.current != null)
         {
             Cursor.visible = true;
             Cursor.lockState = CursorLockMode.None;
         }
+
+        RefreshCameraCollider();
     }
 
     private float NormalizeAngle(float angle)
@@ -556,6 +632,8 @@ public class Transforming : MonoBehaviour
             targetMovePoint = MainUIPos.position;
             targetRotation = MainUIPos.rotation;
         }
+
+        RefreshCameraCollider();
     }
 
     private void MoveCamera()
@@ -570,6 +648,71 @@ public class Transforming : MonoBehaviour
 
             bobOffsetY = Mathf.Lerp(bobOffsetY, 0f, 1f - Mathf.Exp(-bobReturnSpeed * Time.deltaTime));
             currentCrouchY = Mathf.Lerp(currentCrouchY, 0f, 1f - Mathf.Exp(-crouchLerpSpeed * Time.deltaTime));
+        }
+    }
+    #endregion
+
+    #region 相机碰撞 / 穿墙模式
+    /// <summary>拿/补相机上的 CharacterController（场景里已有就复用，不动它的参数）。</summary>
+    private void EnsureCameraCollider()
+    {
+        _cameraCc = GetComponent<CharacterController>();
+        if (_cameraCc != null)
+        {
+            _ccBaseCenter = _cameraCc.center;
+            return;
+        }
+
+        if (!useCameraCollision || !autoAddCameraCollider) return;
+
+        _cameraCc = gameObject.AddComponent<CharacterController>();
+        _cameraCc.center = Vector3.zero;
+        _cameraCc.height = cameraColliderHeight;
+        _cameraCc.radius = cameraColliderRadius;
+        _cameraCc.stepOffset = 0f;
+        _cameraCc.slopeLimit = 180f;
+        _cameraCc.minMoveDistance = 0.001f;
+        _cameraCc.enableOverlapRecovery = true;
+        _cameraCc.enabled = false; // 由 RefreshCameraCollider 统一开关
+        _ccBaseCenter = _cameraCc.center;
+        Debug.Log("[相机] 自动添加了 CharacterController，自由相机移动将不再穿墙。");
+    }
+
+    /// <summary>
+    /// 只在“自由相机手动移动、且没蹲下”时启用相机碰撞；
+    /// 绑定跟随 / 回 UI 位 / 蹲下期间关掉，避免和视觉偏移、直接写 Transform 打架。
+    /// </summary>
+    private void RefreshCameraCollider()
+    {
+        if (_cameraCc == null) return;
+        bool want = useCameraCollision && !_noClip && IsCamCanMove && !_isBound && !isCrouching;
+        if (_cameraCc.enabled != want)
+        {
+            _cameraCc.enabled = want;
+            _ccVerticalVelocity = 0f;
+        }
+    }
+
+    /// <summary>统一的相机位移入口：有启用中的 CharacterController 就走它（挡墙），否则直接写 Transform。</summary>
+    private void MoveFreeCamera(Vector3 worldDelta)
+    {
+        if (worldDelta == Vector3.zero) return;
+
+        if (_cameraCc != null && _cameraCc.enabled)
+        {
+            // CharacterController 不会自己带重力：从高处走下坡/台阶时，没有地面支撑就往下掉。
+            // 用持续累加的重力速度补竖直分量，落地（CollisionFlags.Below）时清零。
+            _ccVerticalVelocity += Physics.gravity.y * Time.deltaTime;
+            if (_ccVerticalVelocity < -40f) _ccVerticalVelocity = -40f;
+
+            Vector3 motion = worldDelta + Vector3.up * (_ccVerticalVelocity * Time.deltaTime);
+            CollisionFlags flags = _cameraCc.Move(motion);
+            if ((flags & CollisionFlags.Below) != 0 && _ccVerticalVelocity < 0f)
+                _ccVerticalVelocity = 0f;
+        }
+        else
+        {
+            transform.position += worldDelta;
         }
     }
     #endregion
@@ -618,6 +761,7 @@ public class Transforming : MonoBehaviour
         Vector2 lookInput = Vector2.zero;
         bool runKey = false;
         bool crouchToggleKey = false;
+        float zoomInput = 0f;   // 滚轮 / 双指捏合缩放量（正=拉远，负=拉近）
 
         // 1. 电脑端输入
         if (Keyboard.current != null && Mouse.current != null)
@@ -633,11 +777,35 @@ public class Transforming : MonoBehaviour
 
             if (isFirstMouseDelta) isFirstMouseDelta = false;
             else lookInput = Mouse.current.delta.ReadValue() * 0.1f;
+
+            // 滚轮缩放
+            Vector2 scroll = Mouse.current.scroll.ReadValue();
+            zoomInput += -scroll.y * zoomSensitivity;
         }
 
         // 2. 手机端触摸输入
         if (Touchscreen.current != null)
         {
+            // 双指捏合缩放
+            var activeTouches = new System.Collections.Generic.List<UnityEngine.InputSystem.Controls.TouchControl>();
+            foreach (var t in Touchscreen.current.touches)
+            {
+                if (t.press.isPressed) activeTouches.Add(t);
+            }
+            if (activeTouches.Count >= 2)
+            {
+                var t0 = activeTouches[0];
+                var t1 = activeTouches[1];
+                Vector2 p0 = t0.position.ReadValue();
+                Vector2 p1 = t1.position.ReadValue();
+                Vector2 prevP0 = p0 - t0.delta.ReadValue();
+                Vector2 prevP1 = p1 - t1.delta.ReadValue();
+                float prevDist = (prevP1 - prevP0).magnitude;
+                float curDist = (p1 - p0).magnitude;
+                if (prevDist > 0.01f)
+                    zoomInput += (curDist - prevDist) * (zoomSensitivity * 0.02f);
+            }
+
             foreach (var touch in Touchscreen.current.touches)
             {
                 if (touch.press.wasPressedThisFrame)
@@ -685,10 +853,23 @@ public class Transforming : MonoBehaviour
             }
         }
 
-        // 3. 状态判定
-        if (crouchToggleKey) isCrouching = !isCrouching;
+        // 3. 状态判定（附身时没有蹲下功能，强制站立）
+        bool prevCrouching = isCrouching;
+        if (crouchToggleKey && !_isBound) isCrouching = !isCrouching;
+        if (_isBound) isCrouching = false;
         isRunning = runKey && moveInput.sqrMagnitude > 0.01f;
         if (isCrouching) isRunning = false;
+
+        // 蹲下/站起状态切换时，刷新相机碰撞体（蹲下时关 CC，纯视觉下移；站起时恢复）
+        if (isCrouching != prevCrouching)
+            RefreshCameraCollider();
+
+        // 3.5 第三人称缩放（附身时有效）
+        if (allowThirdPerson && zoomInput != 0f)
+        {
+            _zoom = Mathf.Clamp01(_zoom + zoomInput);
+        }
+        _zoomSmoothed = Mathf.Lerp(_zoomSmoothed, _zoom, 1f - Mathf.Exp(-zoomSmoothSpeed * Time.deltaTime));
 
         // 4. 应用视角旋转
         if (lookInput != Vector2.zero)
@@ -759,7 +940,7 @@ public class Transforming : MonoBehaviour
         }
     }
 
-    // 自由相机移动
+    // 自由相机移动（有 CharacterController 时走碰撞，不穿墙）
     private void UpdateFreeCameraMovement(Vector2 moveInput)
     {
         float speed = isCrouching ? crouchSpeed : (isRunning ? runSpeed : walkSpeed);
@@ -771,7 +952,7 @@ public class Transforming : MonoBehaviour
         right.y = 0; right.Normalize();
 
         Vector3 moveDir = (forward * moveInput.y + right * moveInput.x).normalized;
-        transform.position += moveDir * speed * Time.deltaTime;
+        MoveFreeCamera(moveDir * speed * Time.deltaTime);
     }
 
     // 自由相机头部起伏
@@ -798,14 +979,21 @@ public class Transforming : MonoBehaviour
         currentCrouchY = Mathf.Lerp(currentCrouchY, targetCrouchY, 1f - Mathf.Exp(-crouchLerpSpeed * Time.deltaTime));
     }
 
+    // 自由相机蹲下：蹲下只是视觉下移，直接改相机 Transform 的 Y，完全绕开 CharacterController。
+    // 之前让 CC 参与（Move/改 center/重力）会和视觉偏移互相打架，导致蹲下后站不起来、越弄越诡异。
+    // 这里用纯 Transform 平移，简单可靠。
     private void ApplyVisualOffset()
     {
         float newOffset = bobOffsetY + currentCrouchY;
-        Vector3 logical = transform.position;
-        logical.y -= appliedVisualOffsetY;
-        logical.y += newOffset;
-        transform.position = logical;
-        appliedVisualOffsetY = newOffset;
+        float delta = newOffset - appliedVisualOffsetY;
+
+        if (Mathf.Abs(delta) > 0.0001f)
+        {
+            Vector3 p = transform.position;
+            p.y += delta;
+            transform.position = p;
+            appliedVisualOffsetY = newOffset;
+        }
     }
     #endregion
 
@@ -829,7 +1017,15 @@ public class Transforming : MonoBehaviour
         // 相机朝向只由 yaw/pitch 决定，不再直接吃头部骨骼的旋转。
         // 这样即使 Animator 在 Update 之后又写了头骨，低头/抬头也不会被动画覆盖。
         Quaternion camRot = Quaternion.Euler(pitch, yaw, 0f);
-        Vector3 camPos = pose.position + camRot * followLocalOffset;
+
+        // 第三人称：缩放值决定偏移量。0=完全第一人称，1=最远第三人称。
+        Vector3 thirdOffset = Vector3.zero;
+        if (allowThirdPerson && _zoomSmoothed > 0.0001f)
+        {
+            thirdOffset = thirdPersonOffset * _zoomSmoothed;
+        }
+
+        Vector3 camPos = pose.position + camRot * (followLocalOffset + thirdOffset);
         transform.SetPositionAndRotation(camPos, camRot);
 
         // 绑定模式清空相机视觉偏移

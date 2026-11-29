@@ -137,6 +137,68 @@ public static class ConfigManager
         return new GlobalConfig();
     }
 
+    /// <summary>
+    /// 删除全部配置相关文件（主文件、备份、临时文件全部删掉）
+    /// </summary>
+    public static bool DeleteAllConfig()
+    {
+        string path = GetConfigPath();
+        bool ok = true;
+
+        // 主配置
+        if (File.Exists(path))
+        {
+            try
+            {
+                File.Delete(path);
+                Debug.Log($"[Config] 已删除主配置：{path}");
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[Config] 删除主配置失败：{e.Message}");
+                ok = false;
+            }
+        }
+
+        // 备份文件
+        string bakPath = path + BackupSuffix;
+        if (File.Exists(bakPath))
+        {
+            try
+            {
+                File.Delete(bakPath);
+                Debug.Log($"[Config] 已删除备份配置：{bakPath}");
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[Config] 删除备份配置失败：{e.Message}");
+                ok = false;
+            }
+        }
+
+        // 临时文件
+        string tmpPath = path + TempSuffix;
+        if (File.Exists(tmpPath))
+        {
+            try
+            {
+                File.Delete(tmpPath);
+                Debug.Log($"[Config] 已删除临时配置：{tmpPath}");
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[Config] 删除临时配置失败：{e.Message}");
+                ok = false;
+            }
+        }
+
+        if (ok)
+        {
+            Debug.Log("[Config] 所有配置删除完成！重启游戏后生效");
+        }
+        return ok;
+    }
+
     private static bool TryReadConfig(string path, out GlobalConfig config)
     {
         config = null;

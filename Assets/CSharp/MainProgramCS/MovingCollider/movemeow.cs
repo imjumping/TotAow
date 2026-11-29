@@ -38,11 +38,15 @@ public class movemeow : MonoBehaviour
     [Tooltip("贴地平滑速度，越大越紧跟地面")]
     public float groundSnapSharpness = 20f;
 
-    [Header("==== 新增：动画速度矫正（解决动画慢、漂移） ====")]
-    [Tooltip("玩家控制动画全局倍率，>1动画变快，<1变慢")]
-    public float animSpeedScale = 1.3f;
-    [Tooltip("AI寻路模式单独动画倍率")]
+    [Header("==== 动画速度（对应 MainProgramStanding blend tree 阈值） ====")]
+    [Tooltip("走路动画对应的 Animator Speed 值。blend tree 里 Walking 的阈值是 1")]
+    public float walkAnimSpeed = 1f;
+    [Tooltip("跑步动画对应的 Animator Speed 值。blend tree 里 Running 的阈值是 3，低于这个值跑步动画永远触发不了")]
+    public float runAnimSpeed = 3f;
+    [Tooltip("AI寻路模式动画倍率")]
     public float aiAnimScale = 1.2f;
+    [Tooltip("AI寻路模式全局动画倍率（兼容保留）。附身模式的走/跑按 walkAnimSpeed/runAnimSpeed 精确映射，不经过此项")]
+    public float animSpeedScale = 1.3f;
     [Tooltip("动画速度平滑，消除突变漂移，推荐8~15")]
     public float animSpeedSmooth = 12f;
     private float _currentAnimParam;
@@ -95,10 +99,10 @@ public class movemeow : MonoBehaviour
         }
         else if (agent != null && agent.enabled && animatorr != null)
         {
-            // NavMesh AI模式动画
+            // NavMesh AI模式动画：保持和旧版一致的倍率（walkAnimSpeed 基准 × animSpeedScale × aiAnimScale）
             float speed = agent.velocity.magnitude;
             float param = speed / Mathf.Max(agent.speed, 0.01f);
-            SetAnimatorSpeed(param * aiAnimScale);
+            SetAnimatorSpeed(param * walkAnimSpeed * animSpeedScale * aiAnimScale);
         }
     }
 
@@ -177,6 +181,7 @@ public class movemeow : MonoBehaviour
     /// <summary>
     /// 设置本帧移动输入。
     /// input 的模长会保留（摇杆推一半就走一半速度），不会被直接归一化成全速。
+    /// 附身（直接控制）时没有蹲下功能：crouching 参数会被忽略，角色强制站立。
     /// </summary>
     public void SetMoveInput(Vector2 input, bool running, bool crouching)
     {
@@ -184,7 +189,8 @@ public class movemeow : MonoBehaviour
 
         _moveInput = Vector2.ClampMagnitude(input, 1f);
         _isRunning = running;
-        _isCrouching = crouching;
+        // 附身时强制起身：蹲下功能已对附身禁用
+        _isCrouching = false;
     }
     #endregion
 
@@ -218,8 +224,9 @@ public class movemeow : MonoBehaviour
 
         ApplyMovement(moveDelta);
 
-        // 摇杆力度0~1作为动画参数
-        float rawParam = moveDir.magnitude;
+        // 动画参数按 blend tree 阈值映射：走路=walkAnimSpeed(1)、跑步=runAnimSpeed(3)。
+        // 摇杆力度保留：推一半就在走路/跑步档之间取一部分。
+        float rawParam = moveDir.magnitude * (_isRunning ? runAnimSpeed : walkAnimSpeed);
         SetAnimatorSpeed(rawParam);
     }
 
@@ -303,10 +310,10 @@ public class movemeow : MonoBehaviour
         return bestY;
     }
 
+    /// <summary>平滑后写入 Animator 的 Speed 参数。value 需要已经是阈值空间（1=走、3=跑）。</summary>
     private void SetAnimatorSpeed(float value)
     {
         if (animatorr == null) return;
-        value *= animSpeedScale;
         _currentAnimParam = Mathf.Lerp(_currentAnimParam, value, animSpeedSmooth * Time.deltaTime);
         animatorr.SetFloat("Speed", _currentAnimParam);
     }
