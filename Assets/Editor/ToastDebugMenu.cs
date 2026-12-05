@@ -14,9 +14,9 @@ public static class ToastDebugMenu
         if (!Application.isPlaying)
         {
             EditorUtility.DisplayDialog(
-                "需要 Play 模式",
-                "提示层是运行时创建的 Canvas，请先进入 Play 模式再点这个菜单。",
-                "好");
+                "以防你不知道",
+                "先开始游玩才能弹出，因为脚本稳定运行需要Play喵",
+                "好喵");
             return;
         }
 
@@ -24,6 +24,8 @@ public static class ToastDebugMenu
             "云端接口未实现",
             "requestUploadTicket() 还没实现\nPOST /uploads · 申请直传地址",
             UIToast.NetworkHold);
+         ToastEnterAnimation.instance.toastit("喵喵喵喵喵喵喵喵喵喵喵喵喵喵喵喵喵喵");
+
     }
 
     [MenuItem("Tools/TotAow/测试普通提示")]
@@ -32,13 +34,14 @@ public static class ToastDebugMenu
         if (!Application.isPlaying)
         {
             EditorUtility.DisplayDialog(
-                "需要 Play 模式",
-                "提示层是运行时创建的 Canvas，请先进入 Play 模式再点这个菜单。",
-                "好");
+                "以防你不知道",
+                "先开始游玩才能弹出，因为脚本稳定运行需要Play喵",
+                "好喵");
             return;
         }
 
-        UIToast.Show("连接成功", false, 2f);
+        UIToast.Show("我在这里喵一句", false, 2f);
+        ToastEnterAnimation.instance.toastit("这是另一个弹窗喵");
     }
 }
 #endif

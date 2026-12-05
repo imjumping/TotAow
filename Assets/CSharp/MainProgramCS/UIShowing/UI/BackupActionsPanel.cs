@@ -210,18 +210,16 @@ public class BackupActionsPanel : MonoBehaviour
         if (_picking || _uploading) return;
         _picking = true;
 
-        try
+        // Android 上系统选择器是异步的，_picking 要保持到用户选完/取消，
+        // 期间面板继续隐藏，免得选择器打开时还能点到底下的按钮。
+        BackupPickerService.PickAsync(kind, picked =>
         {
-            List<PickedItem> picked = BackupPickerService.Pick(kind);
+            _picking = false;
             if (picked == null || picked.Count == 0) return;
 
             BackupUploadQueue.AddRange(picked);
             StartCoroutine(UploadPending());
-        }
-        finally
-        {
-            _picking = false;
-        }
+        });
     }
 
     /// <summary>把清单里还没上传的项依次推上去；文件夹会先展开成文件。</summary>

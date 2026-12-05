@@ -1,0 +1,18 @@
+<Project>
+  <!--
+    Unity 6 生成的 csproj 把 BaseIntermediateOutputPath 指向 Temp\obj\，
+    导致 C# Dev Kit 在 obj\ 下找不到 NuGet 还原产物
+    （<项目>.csproj.nuget.g.props / g.targets、project.assets.json），
+    每个项目被标记为 conservatively dirty，design-time build 不完整，
+    IntelliSense 拿不到引用集（连 System 都无法解析）。
+
+    Unity 把 129 个 csproj 平铺在项目根目录，因此必须按项目名隔离中间目录，
+    否则 project.assets.json / project.nuget.cache 会互相覆盖。
+
+    仅供 IDE / MSBuild 使用，不影响 Unity 自身的编译管线。
+  -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <IntermediateOutputPath>obj\$(MSBuildProjectName)\$(Configuration)\</IntermediateOutputPath>
+  </PropertyGroup>
+</Project>

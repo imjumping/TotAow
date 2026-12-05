@@ -436,6 +436,25 @@ public class CloudApi : MonoBehaviour
 
     private IEnumerator FetchFilesRoutine(Action<RemoteFileDto[]> onOk, Action<string> onError)
     {
+        // 服务端 /api/files 需要 token。没有 token 时先用配置文件里的账号自动登一次，
+        // 否则只会拿到 401（服务端对 401 不记日志，排查时看起来像"请求没发出"）。
+        if (!HasToken)
+        {
+            bool loggedIn = false;
+            string loginError = null;
+            yield return EnsureTokenRoutine((ok, message) =>
+            {
+                loggedIn = ok;
+                loginError = message;
+            });
+
+            if (!loggedIn)
+            {
+                onError?.Invoke(loginError ?? "还没登录，先在登录页连一次服务器");
+                yield break;
+            }
+        }
+
         using (UnityWebRequest request = BuildJson("/api/files", "GET", null, true))
         {
             yield return request.SendWebRequest();
@@ -503,11 +522,28 @@ public class CloudApi : MonoBehaviour
         string url = NetworkManager.BuildServerUrl(Globaldata.ServerIP, path);
         UnityWebRequest request = new UnityWebRequest(url, method);
 
-        byte[] payload = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(json) ? "{}" : json);
-        request.uploadHandler = new UploadHandlerRaw(payload);
+        // 只有带 body 的请求才挂 uploadHandler。
+        // GET（拉清单、删除前查询）挂 UploadHandlerRaw 会让 IL2CPP 网络层一直等 body，
+        // 连接根本不发出，最终 60 秒超时并报 "Request timeout"（抓包看不到任何 SYN）。
+        bool sendsBody = !string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase);
+        if (sendsBody)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(json) ? "{}" : json);
+            request.uploadHandler = new UploadHandlerRaw(payload);
+        }
+        else if (!string.IsNullOrEmpty(json))
+        {
+            // 极少数场景需要 GET 带 body（例如带查询参数的鉴权），这时才挂。
+            byte[] payload = Encoding.UTF8.GetBytes(json);
+            request.uploadHandler = new UploadHandlerRaw(payload);
+        }
+
         request.downloadHandler = new DownloadHandlerBuffer();
-        request.SetRequestHeader("Content-Type", "application/json; charset=utf-8");
         request.SetRequestHeader("Accept", "application/json");
+        if (sendsBody)
+        {
+            request.SetRequestHeader("Content-Type", "application/json; charset=utf-8");
+        }
         request.timeout = TimeoutSeconds;
 
         if (authorized && HasToken)

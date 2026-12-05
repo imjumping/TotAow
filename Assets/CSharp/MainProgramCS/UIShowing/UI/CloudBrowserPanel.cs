@@ -469,13 +469,22 @@ public class CloudBrowserPanel : MonoBehaviour
     {
         if (file == null) return;
 
-        string customDir = null;
         if (file.IsArchive)
         {
-            customDir = BackupPickerService.PickFolder("选择还原到的文件夹");
-            if (string.IsNullOrEmpty(customDir)) return;
+            // 选目录是异步的（Android 上要等 SAF 的 Activity 结果）
+            BackupPickerService.PickFolderAsync("选择还原到的文件夹", customDir =>
+            {
+                if (string.IsNullOrEmpty(customDir)) return;
+                DoRestore(file, customDir);
+            });
+            return;
         }
 
+        DoRestore(file, null);
+    }
+
+    private void DoRestore(RemoteFileDto file, string customDir)
+    {
         _status.text = "正在下载 " + file.name + "…";
         CloudRestoreService.Restore(file, customDir, (ok, message) =>
         {

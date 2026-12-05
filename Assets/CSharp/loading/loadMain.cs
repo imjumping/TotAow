@@ -31,6 +31,8 @@ public class loadMain : MonoBehaviour
         }
         Instance = this;
         DontDestroyOnLoad(gameObject);
+        Cursor.visible = true;
+        Cursor.lockState = CursorLockMode.None;
     }
 
     void UpdateText(float progress01)
@@ -63,6 +65,9 @@ public class loadMain : MonoBehaviour
 
         while (!asyncLoad.isDone)
         {
+            Cursor.visible = true;
+            Cursor.lockState = CursorLockMode.None;
+
             float realLoad = Mathf.Clamp01(asyncLoad.progress / 0.9f);
             float timeRatio = (Time.time - startTime) / minLoadTime;
             

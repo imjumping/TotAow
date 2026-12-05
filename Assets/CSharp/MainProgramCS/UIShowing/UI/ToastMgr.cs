@@ -21,6 +21,7 @@ public class ToastMgr : MonoBehaviour
     private float alphaa;
 
     private bool toasting = false;
+    private bool resumeManualModeAfterToast = false;
     private float _WillAlpha = 0f;
     private int nowtoasttopic = 0;
 
@@ -56,11 +57,18 @@ public class ToastMgr : MonoBehaviour
     }
     void settoast(string _title, string _content, string _leftbutton, string _rightbutton)
     {
+        if (!toasting)
+        {
+            resumeManualModeAfterToast = Transforming.Instance != null
+                && Transforming.Instance.IsCamCanMove;
+        }
+
         titlex.text = _title;
         contentx.text = _content;
         closetext.text = _leftbutton;
         confirmtext.text = _rightbutton;
         toasting = true;
+        if (Transforming.Instance != null) Transforming.Instance.SetManualMode(false);
     }
     public void DeleteData()
     {
@@ -76,6 +84,13 @@ public class ToastMgr : MonoBehaviour
     {
         toasting = false;
         nowtoasttopic = 0;
+
+        bool shouldResumeManualMode = resumeManualModeAfterToast;
+        resumeManualModeAfterToast = false;
+        if (shouldResumeManualMode && Transforming.Instance != null)
+        {
+            Transforming.Instance.SetManualMode(true);
+        }
     }
 public void confirmbut()
 {

@@ -31,13 +31,118 @@ public class PickedItem
 ///
 /// - 编辑器：EditorUtility 面板（只支持单选，多点几次会追加到队列）；
 /// - Windows 独立程序：WinForms 对话框（反射调用，拿不到就当作不可用，不影响编译）；
-/// - Android：系统选择器（SAF）需要一个带 Activity 的 aar，目前会弹统一提示提醒补上。
+/// - Android：走 Assets/Plugins/Android/totaow-chooser.aar（SAF / Photo Picker），
+///   和 native 端共用同一套选择逻辑，见 <see cref="PickAsync"/>。
 ///
 /// 返回值：null = 用户取消 / 当前平台不可用；空列表不会返回。
 /// </summary>
 public static class BackupPickerService
 {
     private static string _lastDirectory = string.Empty;
+
+    // ------------------------------------------------------------ 异步入口（两端统一）
+    //
+    // 系统选择器是异步的（要等 Activity 结果），所以 Android 上必须走回调版。
+    // 编辑器 / Windows 仍是同步对话框，用同一个回调包一层，调用方不用分平台。
+
+    public static void PickAsync(BackupPickKind kind, Action<List<PickedItem>> done)
+    {
+#if UNITY_ANDROID && !UNITY_EDITOR
+        PickOnAndroid(kind, done);
+#else
+        done?.Invoke(Pick(kind));
+#endif
+    }
+
+    /// <summary>
+    /// 只选一个目录（克隆模式、还原压缩包用）。取消返回 null。
+    /// Android 上返回的其实是 AAR 把所选目录展开到 App 私有缓存后的真实路径 ——
+    /// Unity 侧用的是 .NET 文件系统 API，读不了 content:// tree uri。
+    /// 注意：目前还原会写进这个缓存目录，还没做到「直接写回用户选的 SAF 目录」。
+    /// </summary>
+    public static void PickFolderAsync(string title, Action<string> done)
+    {
+#if UNITY_ANDROID && !UNITY_EDITOR
+        TotAowChooser.Pick(new PickRequest
+        {
+            kind = "folder",
+            multiple = false,
+            persistable = true,
+            materialize = true,
+            title = title,
+            tag = "pick_folder"
+        }, result =>
+        {
+            if (result == null || result.cancelled || result.files.Length == 0)
+            {
+                done?.Invoke(null);
+                return;
+            }
+            if (!string.IsNullOrEmpty(result.error))
+            {
+                UIToast.Show("选择失败", result.error, UIToast.NetworkHold);
+                done?.Invoke(null);
+                return;
+            }
+            PickedFileEntry entry = result.files[0];
+            done?.Invoke(!string.IsNullOrEmpty(entry.path) ? entry.path : entry.uri);
+        });
+#else
+        done?.Invoke(PickFolder(title));
+#endif
+    }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+    private static void PickOnAndroid(BackupPickKind kind, Action<List<PickedItem>> done)
+    {
+        string androidKind = kind == BackupPickKind.Photos ? "photo"
+            : kind == BackupPickKind.Videos ? "video"
+            : kind == BackupPickKind.Folder ? "folder" : "file";
+
+        TotAowChooser.Pick(new PickRequest
+        {
+            kind = androidKind,
+            multiple = kind != BackupPickKind.Folder,
+            persistable = true,
+            // 把 content:// 落地成真实文件/目录路径，PickedItem.path 才能被 .NET File API 直接用
+            materialize = true,
+            title = "选择要备份的" + DisplayName(kind),
+            tag = "backup_" + kind
+        }, result =>
+        {
+            if (result == null || result.cancelled)
+            {
+                done?.Invoke(null);
+                return;
+            }
+            if (!string.IsNullOrEmpty(result.error))
+            {
+                UIToast.Show("选择失败", result.error, UIToast.NetworkHold);
+                done?.Invoke(null);
+                return;
+            }
+            if (result.files.Length == 0)
+            {
+                done?.Invoke(null);
+                return;
+            }
+
+            var list = new List<PickedItem>(result.files.Length);
+            for (int i = 0; i < result.files.Length; i++)
+            {
+                PickedFileEntry f = result.files[i];
+                list.Add(new PickedItem
+                {
+                    path = !string.IsNullOrEmpty(f.path) ? f.path : f.uri,
+                    name = string.IsNullOrEmpty(f.name) ? "未命名" : f.name,
+                    sizeBytes = f.size,
+                    kind = kind
+                });
+            }
+            done?.Invoke(list);
+        });
+    }
+#endif
 
     public static string DisplayName(BackupPickKind kind)
     {

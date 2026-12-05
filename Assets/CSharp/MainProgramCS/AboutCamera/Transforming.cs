@@ -221,7 +221,7 @@ public class Transforming : MonoBehaviour
     {
         _noClip = on;
         RefreshCameraCollider();
-        Debug.Log($"[相机] 穿墙模式：{(_noClip ? "开（直接穿过墙壁）" : "关（碰撞挡墙）")}");
+        ToastEnterAnimation.instance.toastit($"[相机] 穿墙模式：{(_noClip ? "开（直接穿过墙壁）" : "关（碰撞挡墙）")}");
     }
 
     /// <summary>当前是否处于穿墙模式。</summary>
