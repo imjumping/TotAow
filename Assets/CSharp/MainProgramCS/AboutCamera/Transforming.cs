@@ -97,8 +97,10 @@ public class Transforming : MonoBehaviour
     private bool isFirstMouseDelta = true;
 
     // 触摸摇杆
-    private int moveTouchId = -1;
-    private int lookTouchId = -1;
+    // 注意：用 Touchscreen.current.touches 的**槽位下标**标识手指，不要用 touchId。
+    // touchId 在抬手/复用时可能读不到稳定值，一旦对不上就会让角色永久卡住（手感全废）。
+    private int moveTouchSlot = -1;
+    private int lookTouchSlot = -1;
     private Vector2 joystickOrigin;
     private Vector2 joystickInput;
 
@@ -232,8 +234,8 @@ public class Transforming : MonoBehaviour
         inputEnabled = on;
         if (!on)
         {
-            moveTouchId = -1;
-            lookTouchId = -1;
+            moveTouchSlot = -1;
+            lookTouchSlot = -1;
             joystickInput = Vector2.zero;
             isFirstMouseDelta = true;
         }
@@ -275,8 +277,8 @@ public class Transforming : MonoBehaviour
             ForceExitManualMode();
         }
 
-        moveTouchId = -1;
-        lookTouchId = -1;
+        moveTouchSlot = -1;
+        lookTouchSlot = -1;
         joystickInput = Vector2.zero;
 
         RefreshCameraCollider();
@@ -786,70 +788,102 @@ public class Transforming : MonoBehaviour
         // 2. 手机端触摸输入
         if (Touchscreen.current != null)
         {
-            // 双指捏合缩放
-            var activeTouches = new System.Collections.Generic.List<UnityEngine.InputSystem.Controls.TouchControl>();
-            foreach (var t in Touchscreen.current.touches)
+            var touches = Touchscreen.current.touches;
+            int touchCount = touches.Count;
+
+            // 每帧先校验角色槽位是否还活着。
+            // 抬手时靠 touchId 匹配容易漏（touchId 会复用/读不到稳定值），一旦漏掉角色就永久卡住，
+            // 表现为"移动和视角全都不听使唤"。这里以 press.isPressed 为准，绝不残留。
+            if (moveTouchSlot >= 0 && (moveTouchSlot >= touchCount || !touches[moveTouchSlot].press.isPressed))
             {
-                if (t.press.isPressed) activeTouches.Add(t);
+                moveTouchSlot = -1;
+                joystickInput = Vector2.zero;
             }
-            if (activeTouches.Count >= 2)
+            if (lookTouchSlot >= 0 && (lookTouchSlot >= touchCount || !touches[lookTouchSlot].press.isPressed))
             {
-                var t0 = activeTouches[0];
-                var t1 = activeTouches[1];
-                Vector2 p0 = t0.position.ReadValue();
-                Vector2 p1 = t1.position.ReadValue();
-                Vector2 prevP0 = p0 - t0.delta.ReadValue();
-                Vector2 prevP1 = p1 - t1.delta.ReadValue();
-                float prevDist = (prevP1 - prevP0).magnitude;
-                float curDist = (p1 - p0).magnitude;
-                if (prevDist > 0.01f)
-                    zoomInput += (curDist - prevDist) * (zoomSensitivity * 0.02f);
+                lookTouchSlot = -1;
             }
 
-            foreach (var touch in Touchscreen.current.touches)
+            // ---- 双指捏合缩放 ----
+            // 只认「右半屏（视角区）里两根正在按下的手指」，且排除摇杆槽位。
+            // 左手摇杆 + 右手转视角时，摇杆手指在左半屏、会被直接排除，绝不会被当成缩放。
+            bool pinchActive = false;
+            if (allowThirdPerson && touchCount > 0)
             {
-                if (touch.press.wasPressedThisFrame)
+                int s0 = -1, s1 = -1;
+                for (int i = 0; i < touchCount; i++)
                 {
-                    Vector2 touchPos = touch.position.ReadValue();
-                    if (touchPos.x < Screen.width / 2f)
+                    if (i == moveTouchSlot) continue;
+                    if (!touches[i].press.isPressed) continue;
+                    if (touches[i].position.ReadValue().x < Screen.width * 0.5f) continue;
+                    if (s0 < 0) s0 = i;
+                    else if (s1 < 0) s1 = i;
+                }
+
+                if (s0 >= 0 && s1 >= 0)
+                {
+                    Vector2 p0 = touches[s0].position.ReadValue();
+                    Vector2 p1 = touches[s1].position.ReadValue();
+                    Vector2 d0 = touches[s0].delta.ReadValue();
+                    Vector2 d1 = touches[s1].delta.ReadValue();
+                    float prevDist = ((p1 - d1) - (p0 - d0)).magnitude;
+                    float curDist = (p1 - p0).magnitude;
+                    float change = curDist - prevDist;
+
+                    // 反向位移判定：真捏合时两指沿连线方向一正一负（相向/背向）；
+                    // 转视角时两指多为同向平移，点积为正，不会命中。
+                    Vector2 axis = (p1 - p0).sqrMagnitude > 0.0001f ? (p1 - p0).normalized : Vector2.right;
+                    bool opposed = Vector2.Dot(d0, axis) * Vector2.Dot(d1, axis) < 0f;
+
+                    if (prevDist > 0.01f && Mathf.Abs(change) > 0.5f && opposed)
                     {
-                        moveTouchId = touch.touchId.ReadValue();
+                        pinchActive = true;
+                        // 取负号：两指分开(change>0) = 放大 = 相机拉近(_zoom 减小)。
+                        // _zoom 的语义是 0=第一人称(最近)、1=最远第三人称。
+                        // 与滚轮的 -scroll.y 方向保持一致。
+                        zoomInput -= change * (zoomSensitivity * 0.02f);
+                    }
+                }
+            }
+
+            // 分配新的手指角色（槽位下标，稳定可靠）
+            for (int i = 0; i < touchCount; i++)
+            {
+                if (!touches[i].press.wasPressedThisFrame) continue;
+                Vector2 touchPos = touches[i].position.ReadValue();
+                if (touchPos.x < Screen.width * 0.5f)
+                {
+                    // 槽位可能被抬起后再复用给新手指：此时要重置摇杆原点，否则一开始就被拉偏
+                    if (moveTouchSlot < 0 || moveTouchSlot == i)
+                    {
+                        moveTouchSlot = i;
                         joystickOrigin = touchPos;
-                    }
-                    else
-                    {
-                        lookTouchId = touch.touchId.ReadValue();
-                    }
-                }
-
-                if (touch.press.isPressed)
-                {
-                    Vector2 touchPos = touch.position.ReadValue();
-                    if (touch.touchId.ReadValue() == moveTouchId)
-                    {
-                        Vector2 delta = touchPos - joystickOrigin;
-                        float maxDist = 100f;
-                        if (delta.magnitude > maxDist) delta = delta.normalized * maxDist;
-                        joystickInput = delta / maxDist;
-                        moveInput = joystickInput;
-                        if (joystickInput.magnitude > mobileRunThreshold) runKey = true;
-                    }
-                    if (touch.touchId.ReadValue() == lookTouchId)
-                    {
-                        lookInput = touch.delta.ReadValue() * 0.05f;
-                    }
-                }
-
-                if (touch.press.wasReleasedThisFrame)
-                {
-                    if (touch.touchId.ReadValue() == moveTouchId)
-                    {
-                        moveTouchId = -1;
                         joystickInput = Vector2.zero;
                     }
-                    if (touch.touchId.ReadValue() == lookTouchId)
-                        lookTouchId = -1;
                 }
+                else
+                {
+                    if (lookTouchSlot < 0 || lookTouchSlot == i)
+                        lookTouchSlot = i;
+                }
+            }
+
+            // 应用移动（摇杆）
+            if (moveTouchSlot >= 0)
+            {
+                Vector2 touchPos = touches[moveTouchSlot].position.ReadValue();
+                Vector2 delta = touchPos - joystickOrigin;
+                float maxDist = 100f;
+                if (delta.magnitude > maxDist) delta = delta.normalized * maxDist;
+                joystickInput = delta / maxDist;
+                moveInput = joystickInput;
+                if (joystickInput.magnitude > mobileRunThreshold) runKey = true;
+            }
+
+            // 应用视角旋转（捏合期间不转视角，两者互斥）
+            if (!pinchActive && lookTouchSlot >= 0)
+            {
+                lookInput = touches[lookTouchSlot].delta.ReadValue() * 0.05f;
             }
         }
 
