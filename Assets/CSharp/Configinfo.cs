@@ -37,6 +37,7 @@ public class Configinfo : MonoBehaviour
     private float currentReveal = 1f;
     private Vector2 lastPanelSize;
     private float lastAppliedReveal = -1f;
+    private bool _androidHintShown;
 
     public string[] GetInputa()
     {
@@ -54,7 +55,8 @@ public class Configinfo : MonoBehaviour
     {
         string[] values = GetInputa();
 
-        string ip = (values[0] ?? "").Trim();
+        // 中文输入法打出来的全角冒号（：）会让 Uri 解析失败，落盘前先清洗成半角
+        string ip = NetworkManager.NormalizeAddress(values[0]);
         if (string.IsNullOrEmpty(ip))
         {
             ip = Globaldata.DefaultServerIP;
@@ -98,8 +100,18 @@ public class Configinfo : MonoBehaviour
     {
         if (ipinput != null)
         {
-            ipinput.SetTextWithoutNotify(
-                string.IsNullOrEmpty(Globaldata.ServerIP) ? Globaldata.DefaultServerIP : Globaldata.ServerIP);
+            string ipText = string.IsNullOrEmpty(Globaldata.ServerIP)
+                ? Globaldata.DefaultServerIP
+                : Globaldata.ServerIP;
+
+            // Android 上把 127.0.0.1 填进输入框只会让人以为「已经填好了」，
+            // 干脆留空，逼着自己填电脑的局域网 IP。
+            if (NetworkManager.IsAndroidRuntime && NetworkManager.IsLoopback(ipText))
+            {
+                ipText = string.Empty;
+            }
+
+            ipinput.SetTextWithoutNotify(ipText);
         }
 
         if (usernamea != null)
@@ -212,7 +224,33 @@ public class Configinfo : MonoBehaviour
 
         loginPanel.SetActive(true);
 
+        ShowAndroidAddressHint();
+
         enterRoutine = StartCoroutine(PlayEnterAnimation());
+    }
+
+    /// <summary>
+    /// Android 真机上 127.0.0.1 是手机自己，从电脑上抄来的地址填到这里必然连不上。
+    /// 每次进登录页时提醒一次（同一个安装只提醒一次，别把用户烦死）。
+    /// </summary>
+    private void ShowAndroidAddressHint()
+    {
+        if (_androidHintShown || !NetworkManager.IsAndroidRuntime)
+        {
+            return;
+        }
+
+        if (!NetworkManager.IsLoopback(Globaldata.ServerIP))
+        {
+            return;
+        }
+
+        _androidHintShown = true;
+        UIToast.Show(
+            "服务器地址要填电脑的",
+            "Android 上 127.0.0.1 是手机自己。请填电脑的局域网 IP，例如 192.168.3.162:5000，手机和电脑连同一个 Wi-Fi",
+            true,
+            6f);
     }
 
     private void HidePanel()

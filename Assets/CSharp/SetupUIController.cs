@@ -437,7 +437,12 @@ public class SetupUIController : MonoBehaviour
                 break;
 
             case LoginCheckStatus.ConnectionFailed:
-                UIToast.Show("无法连接服务器", true, 3.5f);
+                // 只有这一处跟原来不同：把真实原因（地址填错 / 不可达 / 超时）显示出来，
+                // 否则 Android 上永远只有一句「无法连接服务器」，查不出是填了 127.0.0.1。
+                UIToast.Show(
+                    string.IsNullOrEmpty(result.Message) ? "无法连接服务器" : result.Message,
+                    true,
+                    5f);
                 break;
 
             case LoginCheckStatus.InvalidInput:

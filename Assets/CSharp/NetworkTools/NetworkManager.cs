@@ -51,8 +51,11 @@ public class NetworkManager : MonoBehaviour
     /// <summary>没写端口时默认连 5000。</summary>
     public const int DefaultPort = 5000;
 
-    /// <summary>单次请求超时（秒）。</summary>
-    public const int RequestTimeoutSeconds = 6;
+    /// <summary>单次请求超时（秒）。手机走 Wi-Fi 首次连接偶尔很慢，6 秒容易误报超时。</summary>
+    public const int RequestTimeoutSeconds = 10;
+
+    /// <summary>连接失败后重试的等待时间（半秒），只重试一次。</summary>
+    private const float RetryDelaySeconds = 0.5f;
 
     private const string ConnectPath = "/api/connect";
 
@@ -113,17 +116,73 @@ public class NetworkManager : MonoBehaviour
     private IEnumerator VerifyRoutine(string ip, string username, string password,
         Action<LoginCheckResult> onResult)
     {
-        string url = BuildServerUrl(ip, ConnectPath);
+        string address = NormalizeAddress(ip);
+
+        // 桌面端留空时沿用 127.0.0.1；Android 上留空没有意义（那是手机自己），直接拦下来。
+        if (address.Length == 0 && !IsAndroidRuntime)
+        {
+            address = Globaldata.DefaultServerIP;
+        }
+
+        LoginCheckResult result;
+
+        // 先把「这个地址在 Android 上根本不可能通」的情况挡掉，
+        // 否则用户只会看到一句笼统的「无法连接服务器」，永远查不出是填了 127.0.0.1。
+        string addressProblem = DescribeAddressProblem(address);
+        if (addressProblem != null)
+        {
+            result = new LoginCheckResult(LoginCheckStatus.ConnectionFailed, "INVALID_ADDRESS", addressProblem, 0);
+            Debug.LogWarning($"<color=orange>[Network] 地址被拒绝: {result}</color>");
+            LastLoginResult = result;
+            Globaldata.LoggedIn = false;
+            SafeInvoke(onResult, result);
+            yield break;
+        }
+
+        string url = BuildServerUrl(address, ConnectPath);
 
         AuthRequest payload = new AuthRequest
         {
-            ip = string.IsNullOrWhiteSpace(ip) ? Globaldata.DefaultServerIP : ip.Trim(),
+            ip = address,
             username = (username ?? "").Trim(),
             password = password ?? ""
         };
 
         byte[] body = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
 
+        // 手机上 Wi-Fi 刚唤醒 / 刚切网时第一次连接常失败，重试一次能省掉一大半「重进一次就好了」。
+        int attempts = IsAndroidRuntime ? 2 : 1;
+        LoginCheckResult[] slot = new LoginCheckResult[1];
+
+        for (int attempt = 1; attempt <= attempts; attempt++)
+        {
+            yield return SendVerify(url, body, slot);
+            result = slot[0];
+            if (result == null || result.Status != LoginCheckStatus.ConnectionFailed || attempt == attempts)
+            {
+                break;
+            }
+
+            Debug.LogWarning($"[Network] 第 {attempt} 次连接失败，{RetryDelaySeconds}s 后重试: {result.Message}");
+            yield return new WaitForSecondsRealtime(RetryDelaySeconds);
+        }
+
+        result = slot[0] ?? new LoginCheckResult(LoginCheckStatus.Unknown, "NO_RESULT", "请求没有产生结果");
+
+        LastLoginResult = result;
+        Globaldata.LoggedIn = result.IsSuccess;
+
+        if (result.IsSuccess)
+            Debug.Log($"<color=green>[Network] 登录验证成功: {result}</color>");
+        else
+            Debug.LogWarning($"<color=orange>[Network] 登录验证失败: {result}</color>");
+
+        SafeInvoke(onResult, result);
+    }
+
+    /// <summary>发一次 /api/connect，把结果塞进 slot（协程里没法 out 参数）。</summary>
+    private IEnumerator SendVerify(string url, byte[] body, LoginCheckResult[] slot)
+    {
         using (UnityWebRequest req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST))
         {
             req.uploadHandler = new UploadHandlerRaw(body);
@@ -132,16 +191,13 @@ public class NetworkManager : MonoBehaviour
             req.SetRequestHeader("Accept", "application/json");
             req.timeout = RequestTimeoutSeconds;
 
-            Debug.Log($"<color=yellow>[Network] 验证登录: {url} (用户: {payload.username})</color>");
+            Debug.Log($"<color=yellow>[Network] 验证登录: {url}</color>");
 
             yield return req.SendWebRequest();
 
-            LoginCheckResult result = Interpret(req);
-            LastLoginResult = result;
-            Globaldata.LoggedIn = result.IsSuccess;
+            slot[0] = Interpret(req);
 
-            // 服务端在登录成功时会带一个 token，存下来给备份接口用
-            if (result.IsSuccess)
+            if (slot[0].IsSuccess)
             {
                 AuthResponse parsed = TryParse(req.downloadHandler != null ? req.downloadHandler.text : null);
                 if (parsed != null && !string.IsNullOrEmpty(parsed.token))
@@ -149,21 +205,140 @@ public class NetworkManager : MonoBehaviour
                     CloudApi.SetToken(parsed.token);
                 }
             }
-
-            if (result.IsSuccess)
-                Debug.Log($"<color=green>[Network] 登录验证成功: {result}</color>");
-            else
-                Debug.LogWarning($"<color=orange>[Network] 登录验证失败: {result}</color>");
-
-            try
+            else if (slot[0].Status == LoginCheckStatus.ConnectionFailed)
             {
-                onResult?.Invoke(result);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e);
+                // 原始错误（DNS 失败 / 连接被拒 / 超时）比笼统的提示有用得多，必须留在日志里
+                Debug.LogWarning($"[Network] 连接失败详情: result={req.result} code={req.responseCode} error={req.error}");
             }
         }
+    }
+
+    private static void SafeInvoke(Action<LoginCheckResult> onResult, LoginCheckResult result)
+    {
+        try
+        {
+            onResult?.Invoke(result);
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+        }
+    }
+
+    /// <summary>
+    /// 编辑器里跑 Android 逻辑（真机调试）时也要按 Android 处理，所以只看编译目标。
+    /// </summary>
+    public static bool IsAndroidRuntime
+    {
+        get
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            return true;
+#else
+            return false;
+#endif
+        }
+    }
+
+    /// <summary>
+    /// 清洗用户输入的服务器地址：
+    /// 去掉全角冒号/斜杠（中文输入法常见）、空格、引号，以及结尾多余的 /。
+    /// </summary>
+    public static string NormalizeAddress(string raw)
+    {
+        if (raw == null) return string.Empty;
+
+        string value = raw.Trim();
+
+        // MediaPlayer 里复制来的地址经常带引号、全角符号
+        value = value
+            .Replace('：', ':')
+            .Replace('／', '/')
+            .Replace('。', '.')
+            .Replace("“", string.Empty)
+            .Replace("”", string.Empty)
+            .Replace("\"", string.Empty)
+            .Replace("'", string.Empty)
+            .Replace(" ", string.Empty)
+            .Replace("\t", string.Empty);
+
+        while (value.EndsWith("/", StringComparison.Ordinal))
+        {
+            value = value.Substring(0, value.Length - 1);
+        }
+
+        return value;
+    }
+
+    /// <summary>127.0.0.1 / localhost / 0.0.0.0 这类「只能连到自己」的地址。</summary>
+    public static bool IsLoopback(string raw)
+    {
+        string value = NormalizeAddress(raw);
+        if (value.Length == 0) return false;
+
+        string host = value;
+
+        if (value.Contains("://"))
+        {
+            if (!Uri.TryCreate(value, UriKind.Absolute, out Uri uri) || string.IsNullOrEmpty(uri.Host))
+            {
+                return false;
+            }
+
+            host = uri.Host;
+        }
+        else if (value.StartsWith("[", StringComparison.Ordinal))
+        {
+            int close = value.IndexOf(']');
+            host = close > 0 ? value.Substring(1, close - 1) : value;
+        }
+        else
+        {
+            int firstColon = value.IndexOf(':');
+            bool looksLikeIpv6 = firstColon >= 0 && value.IndexOf(':', firstColon + 1) >= 0;
+            if (!looksLikeIpv6 && firstColon > 0)
+            {
+                host = value.Substring(0, firstColon);
+            }
+        }
+
+        host = host.Trim('[', ']').ToLowerInvariant();
+
+        return host == "localhost"
+            || host == "::1"
+            || host == "0.0.0.0"
+            || host == "127.0.0.1"
+            || host.StartsWith("127.", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 返回「这个地址为什么连不上」的说明；返回 null 表示地址可用。
+    /// 桌面端允许留空（会退回 127.0.0.1），Android 上必须填电脑的局域网 IP。
+    /// </summary>
+    public static string DescribeAddressProblem(string raw)
+    {
+        string address = NormalizeAddress(raw);
+
+        if (address.Length == 0)
+        {
+            return IsAndroidRuntime
+                ? "没有填服务器地址。Android 上要填电脑的局域网 IP，例如 192.168.3.162:5000（手机和电脑连同一个 Wi-Fi）"
+                : null;
+        }
+
+        string withScheme = address.Contains("://") ? address : "http://" + address;
+
+        if (!Uri.TryCreate(withScheme, UriKind.Absolute, out Uri uri) || string.IsNullOrEmpty(uri.Host))
+        {
+            return $"服务器地址格式不对：{raw}。正确写法像 192.168.3.162:5000 或 http://192.168.3.162:5000";
+        }
+
+        if (IsAndroidRuntime && IsLoopback(address))
+        {
+            return $"Android 上 {address} 指的是手机自己，连不到电脑。请填电脑的局域网 IP，例如 192.168.3.162:5000，并确认手机和电脑在同一个 Wi-Fi";
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -176,9 +351,13 @@ public class NetworkManager : MonoBehaviour
     /// </summary>
     public static string BuildServerUrl(string rawAddress, string apiPath)
     {
-        string address = string.IsNullOrWhiteSpace(rawAddress)
-            ? Globaldata.DefaultServerIP
-            : rawAddress.Trim();
+        string address = NormalizeAddress(rawAddress);
+
+        if (address.Length == 0)
+        {
+            // Android 上没有「默认服务器」这回事，硬塞 127.0.0.1 只会让人以为网络坏了
+            address = IsAndroidRuntime ? "127.0.0.1" : Globaldata.DefaultServerIP;
+        }
 
         bool hasExplicitScheme = address.Contains("://");
         if (!hasExplicitScheme)
@@ -233,10 +412,18 @@ public class NetworkManager : MonoBehaviour
         if (httpCode == 0 || req.result == UnityWebRequest.Result.ConnectionError)
         {
             string detail = string.IsNullOrEmpty(req.error) ? "无法连接服务器" : req.error;
+            string target = DescribeTarget(req.url);
+
+            // 手机上失败原因基本就三类：IP 不通、端口没开、两台设备不在同一个网段。
+            // 直接把目标地址和排查顺序写进提示，比一句「无法连接服务器」有用得多。
+            string hint = IsAndroidRuntime
+                ? "检查：手机和电脑是否在同一个 Wi-Fi、电脑防火墙是否放行该端口、服务端是否监听 0.0.0.0"
+                : "检查服务端是否在运行、端口是否被防火墙挡住";
+
             return new LoginCheckResult(
                 LoginCheckStatus.ConnectionFailed,
                 "NETWORK_UNREACHABLE",
-                $"无法连接服务器：{detail}",
+                $"连不上 {target}（{detail}）。{hint}",
                 httpCode);
         }
 
@@ -333,6 +520,19 @@ public class NetworkManager : MonoBehaviour
         }
 
         return new LoginCheckResult(LoginCheckStatus.Unknown, "UNKNOWN", $"未知响应 (HTTP {httpCode})", httpCode);
+    }
+
+    /// <summary>把 url 里的 host:port 提出来，用于提示文案。</summary>
+    private static string DescribeTarget(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return "服务器";
+
+        if (Uri.TryCreate(url, UriKind.Absolute, out Uri uri) && !string.IsNullOrEmpty(uri.Host))
+        {
+            return $"{uri.Host}:{uri.Port}";
+        }
+
+        return url;
     }
 
     private static bool IsPasswordErrorCode(string code)
